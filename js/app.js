@@ -3,7 +3,7 @@
   const $ = (s, r) => (r || document).querySelector(s);
   const view = $('#view');
   // 和 sw.js 里的 CACHE 保持一致，用来确认 iPad 上跑的是哪个版本
-  const APP_VERSION = 'eb-v11';
+  const APP_VERSION = 'eb-v22';
 
   const PRAISE = [
     '太棒了！完全正确！🎉',
@@ -111,6 +111,7 @@
     const x = log[k];
     x.newCount = x.newCount || { word: 0, phrase: 0, sentence: 0 };
     x.reviewCount = x.reviewCount || { word: 0, phrase: 0, sentence: 0 };
+    x.studyDone = x.studyDone || [];   // 今日新词卡片里已点「认识」的 key
     return x;
   }
   Store.bumpLog = function (patch) {
@@ -145,7 +146,17 @@
     }).join('');
 
     const steps = newSteps.concat(reviewSteps);
-    return { steps, total: steps.length, rows };
+
+    // 新词先学队列：仅 new 单词、标记了 needStudy、且还没建立学习记录
+    const studyQueue = [];
+    newSteps.forEach(st => {
+      const it = st.item;
+      if (it.type !== 'word' || !it.needStudy) return;
+      if (Store.getRecord(Store.keyOf(it))) return;
+      studyQueue.push(it);
+    });
+
+    return { steps, total: steps.length, rows, studyQueue };
   }
 
   function prettyDay(ds) {
@@ -217,8 +228,13 @@
   }
 
   function renderToday() {
-    const { steps, total, rows } = buildSteps();
+    const { steps, total, rows, studyQueue } = buildSteps();
     const today = Scheduler.todayStr();
+    const s = Store.getSettings();
+    // 今天还没在卡片里点过「认识」的新词
+    const studyDone = new Set(todayLog().studyDone || []);
+    const pendingStudy = (s.preStudy === false ? [] : studyQueue)
+      .filter(it => !studyDone.has(Store.keyOf(it)));
 
     // 今日任务全部完成 → 自动打卡（每天只记一次）
     let just = null;
@@ -232,10 +248,11 @@
       <div class="card">
         <h2>今日任务</h2>
         ${rows}
+        ${pendingStudy.length ? `<div class="task-row"><div class="n">🔤 新词先学</div><div class="count">还有 <b>${pendingStudy.length}</b> 个要认一认</div></div>` : ''}
         <p class="muted" style="margin:10px 2px 0">每天固定安排，学完自动排复习～</p>
       </div>
 
-      <button id="startBtn" class="btn big" ${total ? '' : 'disabled'}>${total ? '开始听写 (' + total + ')' : '今日任务已完成 🎉'}</button>
+      <button id="startBtn" class="btn big" ${total ? '' : 'disabled'}>${total ? (pendingStudy.length ? '先学 ' + pendingStudy.length + ' 个新词，再默写' : '开始听写 (' + total + ')') : '今日任务已完成 🎉'}</button>
 
       <div class="card" style="margin-top:14px">
         <h2>学习进度</h2>
@@ -244,7 +261,10 @@
     `;
 
     const sb = $('#startBtn');
-    if (sb && total) sb.onclick = () => startSession(steps, '今日听写');
+    if (sb && total) sb.onclick = () => {
+      if (pendingStudy.length) startStudy(pendingStudy, () => startSession(steps, '今日听写'));
+      else startSession(steps, '今日听写');
+    };
     bindCheckin(today, total);
 
     if (just && just.changed) {
@@ -611,6 +631,83 @@
     $('#session').classList.add('hidden');
     $('#session').setAttribute('aria-hidden', 'true');
     sess = null; go(currentTab);
+  }
+
+  /* ---------------- 新词先学（卡片） ---------------- */
+  // 只用于带 needStudy 的新单词：认识 → 移出队列；不认识 → 放回队尾再来一遍
+  let study = null;
+
+  function startStudy(items, onDone) {
+    if (!items.length) { if (onDone) onDone(); return; }
+    study = { queue: items.slice(), total: items.length, known: 0, onDone };
+    $('#session').classList.remove('hidden');
+    $('#session').setAttribute('aria-hidden', 'false');
+    preloadAudio(items.map(it => ({ item: it })));
+    renderStudyCard();
+  }
+
+  // 记住今天已经认识的词：中途退出后下次接着学，不用从头来
+  function markStudyKnown(it) {
+    const log = todayLog();
+    const k = Store.keyOf(it);
+    if (log.studyDone.indexOf(k) < 0) log.studyDone.push(k);
+    Store.bumpLog({ studyDone: log.studyDone });
+  }
+
+  function renderStudyCard() {
+    if (!study) return;
+    const it = study.queue[0];
+    if (!it) {                       // 全部认识 → 进入默写
+      const cb = study.onDone;
+      study = null;
+      toast('新词都认识啦，开始默写！');
+      if (cb) cb();
+      return;
+    }
+
+    const parts = String(it.syl || it.en).split('|').filter(Boolean);
+    const sylHtml = parts.map((p, i) =>
+      `<span class="syl syl-${i % 5}">${esc(p)}</span>`).join('');
+    const pct = study.total ? Math.round(study.known / study.total * 100) : 0;
+
+    $('#session').innerHTML = `
+      <div class="sess-top">
+        <button class="close" id="studyClose">✕</button>
+        <div class="bar"><i style="width:${pct}%"></i></div>
+        <div class="sess-count">${study.known}/${study.total}</div>
+      </div>
+
+      <div class="study-card">
+        <div class="study-tag">先学新词</div>
+        <div class="study-word">${sylHtml}<button class="speak-btn" id="studySpeak" title="听一下读音">🔊</button></div>
+        <div class="study-zh">${esc(it.zh)}</div>
+        ${it.ex ? `<div class="study-ex"><span class="ex-lbl">例句</span>${esc(it.ex)}<button class="speak-mini" id="studyExSpeak" title="读一遍例句">🔊</button></div>` : ''}
+      </div>
+
+      <div class="study-tip">按音节拼一拼，记住就点「认识」</div>
+
+      <div class="actions study-actions">
+        <button class="btn ghost" id="unkBtn">还不认识</button>
+        <button class="btn green" id="knowBtn">认识</button>
+      </div>
+    `;
+
+    $('#studyClose').onclick = () => {
+      if (confirm('先不学了？已点「认识」的会记住，下次接着学。')) endSession();
+    };
+    $('#studySpeak').onclick = () => speakEn(it.en);
+    const exSp = $('#studyExSpeak');
+    if (exSp) exSp.onclick = () => sysSpeak(it.ex);
+    $('#knowBtn').onclick = () => {
+      markStudyKnown(it);
+      study.queue.shift();
+      study.known++;
+      renderStudyCard();
+    };
+    $('#unkBtn').onclick = () => {
+      study.queue.push(study.queue.shift());   // 放回队尾，等会儿再来一遍
+      renderStudyCard();
+    };
   }
 
   function nextStep() {
@@ -1006,6 +1103,8 @@
         ${num('单词', 'word')}${num('词组', 'phrase')}${num('句子', 'sentence')}
         <div class="sec-title">每日复习上限</div>
         ${numR('单词', 'word')}${numR('词组', 'phrase')}${numR('句子', 'sentence')}
+        <div class="sec-title">新词先学</div>
+        <label class="toggle-row"><input type="checkbox" id="preStudyChk" ${s.preStudy === false ? '' : 'checked'}> 生词先看卡片认识，再开始默写</label>
         <div class="sec-title">我的愿望</div>
         <button class="btn ghost" id="editWish" style="width:100%;margin-top:8px">${Store.getCheckin().wish ? '✏️ 修改我的愿望' : '✍️ 写下我的愿望'}</button>
         <div class="sec-title">数据备份</div>
@@ -1058,7 +1157,7 @@
       const dn = { word: 8, phrase: 2, sentence: 1 }, dr = { word: 8, phrase: 2, sentence: 1 };
       panel.querySelectorAll('[data-new]').forEach(i => dn[i.dataset.new] = Math.max(0, parseInt(i.value, 10) || 0));
       panel.querySelectorAll('[data-rev]').forEach(i => dr[i.dataset.rev] = Math.max(0, parseInt(i.value, 10) || 0));
-      Store.saveSettings({ dailyNew: dn, dailyReview: dr });
+      Store.saveSettings({ dailyNew: dn, dailyReview: dr, preStudy: $('#preStudyChk').checked });
       closeSettings(); toast('已保存'); go(currentTab);
     };
   }

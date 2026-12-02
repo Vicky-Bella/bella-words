@@ -13,6 +13,7 @@ const Store = (function () {
     dailyNew: { word: 8, phrase: 2, sentence: 1 },
     dailyReview: { word: 8, phrase: 2, sentence: 1 },
     intervals: [1, 2, 4, 7, 15],
+    preStudy: true,   // 生词先看卡片认识，再进入默写
   };
 
   function read(key, def) {
@@ -147,8 +148,8 @@ const Store = (function () {
     return { gained, celebration };
   }
 
-  // 内置词库 + 用户上传词库
-  let builtin = (window.LEXICON || []);
+  // 内置词库 + 3500 词表 + 用户上传词库
+  let builtin = (window.LEXICON || []).concat(window.LEXICON3500 || []);
   let allLex = builtin.concat(userLex);
 
   function keyOf(item) { return item.type + '|' + String(item.en).toLowerCase(); }
