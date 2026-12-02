@@ -1,12 +1,13 @@
 /* Service Worker：预缓存全部文件，让 iPad 加到主屏后离线秒开。
    更新 App 后请把下面的版本号 +1，用户下次打开即自动更新。 */
-const CACHE = 'eb-v21';
+const CACHE = 'eb-v22';
 
 const ASSETS = [
   './',
   './index.html',
   './style.css',
   './data.js',
+  './data3500.js',
   './manifest.webmanifest',
   './js/store.js',
   './js/scheduler.js',
