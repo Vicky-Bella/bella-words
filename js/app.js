@@ -3,7 +3,7 @@
   const $ = (s, r) => (r || document).querySelector(s);
   const view = $('#view');
   // 和 sw.js 里的 CACHE 保持一致，用来确认 iPad 上跑的是哪个版本
-  const APP_VERSION = 'eb-v22';
+  const APP_VERSION = 'eb-v23';
 
   const PRAISE = [
     '太棒了！完全正确！🎉',
@@ -91,12 +91,12 @@
   let currentTab = 'today';
   const RENDER = {
     today: renderToday, mistakes: renderMistakes,
-    lexicon: renderLexicon, upload: renderUpload,
+    lexicon: renderLexicon, history: renderHistory, upload: renderUpload,
   };
   function go(tab) {
     currentTab = tab;
     document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-    $('#pageTitle').textContent = { today: '今日任务', mistakes: '错题本', lexicon: '词库', upload: '上传 Word' }[tab];
+    $('#pageTitle').textContent = { today: '今日任务', mistakes: '错题本', lexicon: '词库', history: '学习记录', upload: '上传 Word' }[tab];
     $('#todayLabel').textContent = prettyDate();
     view.innerHTML = '';
     RENDER[tab]();
@@ -899,6 +899,66 @@
       <button class="btn big" id="doneBtn">完成</button>
     `;
     $('#doneBtn').onclick = endSession;
+  }
+
+  /* ---------------- 学习记录 ---------------- */
+  function renderHistory() {
+    const records = Object.values(Store.getRecords());
+    const ivLen = (Store.getSettings().intervals || []).length || 5;
+    const today = Scheduler.todayStr();
+
+    if (!records.length) {
+      view.innerHTML = `<div class="card center"><div style="font-size:44px">📖</div><h2>还没有学习记录</h2><p class="muted">开始今日任务后，学过的内容会按时间顺序出现在这里。</p></div>`;
+      return;
+    }
+
+    // 按首次学习时间倒序（最新的在最上面）；同一天保持原本的学习顺序
+    records.sort((a, b) => String(b.learnedAt || '').localeCompare(String(a.learnedAt || '')));
+
+    const mastered = records.filter(r => r.mastered).length;
+    const totalRight = records.reduce((n, r) => n + (r.correct || 0), 0);
+    const totalWrong = records.reduce((n, r) => n + (r.wrong || 0), 0);
+    const rate = totalRight + totalWrong ? Math.round(totalRight / (totalRight + totalWrong) * 100) : 0;
+
+    // 按首次学习日期分组
+    const groups = [];
+    records.forEach(r => {
+      const d = r.learnedAt || '未知日期';
+      let g = groups[groups.length - 1];
+      if (!g || g.date !== d) { g = { date: d, items: [] }; groups.push(g); }
+      g.items.push(r);
+    });
+
+    const rows = groups.map(g => `
+      <div class="hist-date">${esc(g.date)} · ${g.items.length} 个</div>
+      ${g.items.map(r => {
+        const status = r.mastered
+          ? '<span class="hist-chip ok">已掌握 ✅</span>'
+          : `<span class="hist-chip">复习 ${r.stage || 0}/${ivLen}</span>`;
+        const due = (!r.mastered && r.nextDue)
+          ? (r.nextDue <= today ? '<span class="hist-due">今天复习</span>' : `<span class="hist-due">下次 ${esc(r.nextDue)}</span>`)
+          : '';
+        return `<div class="hist-item">
+          <div class="hist-main">
+            <div class="li-en">${esc(r.en)}</div>
+            <div class="li-zh">${esc(r.zh)}</div>
+            <div class="hist-meta">${typeLabel(r.type)}${r.unit ? ' · ' + esc(r.unit) : ''} · 对 ${r.correct || 0} / 错 ${r.wrong || 0}</div>
+          </div>
+          <div class="hist-side">${status}${due}</div>
+        </div>`;
+      }).join('')}
+    `).join('');
+
+    view.innerHTML = `
+      <div class="card">
+        <h2>学习记录</h2>
+        <div class="task-row"><div class="n">累计学过</div><div class="count"><b>${records.length}</b> 条</div></div>
+        <div class="task-row"><div class="n">已掌握</div><div class="count"><b>${mastered}</b> 条</div></div>
+        <div class="task-row"><div class="n">答题正确率</div><div class="count">${rate}%（对 ${totalRight} / 错 ${totalWrong}）</div></div>
+        <p class="muted" style="margin:10px 2px 0">按首次学习时间倒序排列，最新的在最上面。复习进度满分是 ${ivLen} 次。</p>
+      </div>
+      <div class="card">${rows}</div>
+    `;
   }
 
   /* ---------------- 错题本 ---------------- */
