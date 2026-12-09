@@ -34,6 +34,20 @@ const Scheduler = (function () {
     return /2下/.test((it && it.source) || '') ? 1 : 0;
   }
 
+  // 是否为 3A 内容（prio 0：words.docx + 3A学习单 1~7）
+  function is3A(it) { return prioOf(it) === 0; }
+
+  // 3A 是否全部已掌握：只要还有 3A 没学过、或学过但没掌握，就返回 false
+  function all3AMastered() {
+    const records = Store.getRecords();
+    for (const it of Store.lexicon()) {
+      if (!is3A(it)) continue;
+      const r = records[Store.keyOf(it)];
+      if (!r || !r.mastered) return false;
+    }
+    return true;
+  }
+
   // 先按优先级（3A 在前），同优先级再按单元顺序
   function byOrder(a, b) {
     const p = prioOf(a) - prioOf(b);
@@ -41,11 +55,39 @@ const Scheduler = (function () {
   }
 
   // 今日新学：该类型里还没学过（无记录）的，按优先级+单元顺序取前 limit 个
+  // 3A 没全部掌握前，只推 3A 的新词，2下 / 3500 词先按住，等 3A 全部掌握再放开
   function newItems(type, limit) {
     const lex = Store.lexicon().filter(x => x.type === type).sort(byOrder);
     const records = Store.getRecords();
-    const fresh = lex.filter(x => !records[Store.keyOf(x)]);
+    let fresh = lex.filter(x => !records[Store.keyOf(x)]);
+    if (!all3AMastered()) fresh = fresh.filter(is3A);
     return fresh.slice(0, limit);
+  }
+
+  // 3A 冲刺模式：3A 新词不够填满新学配额时，用「已学但未掌握」的 3A 内容补齐，当天密集练习
+  // exclude：今天已安排复习 / 已做过的 key，避免同一天重复出现
+  function sprintFillItems(type, limit, exclude) {
+    if (!limit) return [];
+    const records = Store.getRecords();
+    const out = [];
+    for (const it of Store.lexicon()) {
+      if (it.type !== type || !is3A(it)) continue;
+      const k = Store.keyOf(it);
+      if (exclude && exclude.has(k)) continue;
+      const r = records[k];
+      if (!r || r.mastered) continue;        // 只补未掌握的；真正的新词由 newItems 负责
+      out.push(it);
+    }
+    // 最该先练：进度最低（stage 小）→ 最久没复习（lastReview 早）→ 单元顺序
+    out.sort((a, b) => {
+      const ra = records[Store.keyOf(a)], rb = records[Store.keyOf(b)];
+      const st = (ra.stage || 0) - (rb.stage || 0);
+      if (st !== 0) return st;
+      const lr = String(ra.lastReview || '').localeCompare(String(rb.lastReview || ''));
+      if (lr !== 0) return lr;
+      return unitNum(a.unit) - unitNum(b.unit);
+    });
+    return out.slice(0, limit);
   }
 
   // 今日复习：到期且未掌握的，按优先级+单元顺序排列
@@ -105,6 +147,7 @@ const Scheduler = (function () {
   return {
     todayStr, addDays, diffDays, isDue,
     newItems, reviewItems, cappedReview, stats, todayProgress,
+    all3AMastered, is3A, sprintFillItems,
     typeLabel: (t) => ({ word: '单词', phrase: '词组', sentence: '句子' }[t] || t),
   };
 })();

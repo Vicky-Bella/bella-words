@@ -3,7 +3,7 @@
   const $ = (s, r) => (r || document).querySelector(s);
   const view = $('#view');
   // 和 sw.js 里的 CACHE 保持一致，用来确认 iPad 上跑的是哪个版本
-  const APP_VERSION = 'eb-v23';
+  const APP_VERSION = 'eb-v25';
 
   const PRAISE = [
     '太棒了！完全正确！🎉',
@@ -112,6 +112,7 @@
     x.newCount = x.newCount || { word: 0, phrase: 0, sentence: 0 };
     x.reviewCount = x.reviewCount || { word: 0, phrase: 0, sentence: 0 };
     x.studyDone = x.studyDone || [];   // 今日新词卡片里已点「认识」的 key
+    x.doneKeys = x.doneKeys || [];     // 今日已做过的题 key，冲刺补题时避免重复
     return x;
   }
   Store.bumpLog = function (patch) {
@@ -126,22 +127,41 @@
     const s = Store.getSettings();
     const log = todayLog();
     const TYPES = ['word', 'phrase', 'sentence'];
+    const sprint = !Scheduler.all3AMastered();   // 3A 冲刺模式：3A 没全掌握前，新学+复习都只出 3A
+
+    // 记录本身不带 prio/source，用 key 回查词库判断是不是 3A
+    const is3AKey = {};
+    for (const it of Store.lexicon()) is3AKey[Store.keyOf(it)] = Scheduler.is3A(it);
 
     const allReview = Scheduler.reviewItems();
+    // 冲刺模式：复习只出 3A 到期的，2下 / 3500 到期的先按住
+    const reviewSrc = sprint ? allReview.filter(r => is3AKey[r.key]) : allReview;
     const revByType = { word: [], phrase: [], sentence: [] };
-    allReview.forEach(r => (revByType[r.type] || revByType.word).push(r));
+    reviewSrc.forEach(r => (revByType[r.type] || revByType.word).push(r));
+
+    // 今天已安排复习 / 已做过的 key，补新学配额时不要重复
+    const excludeKeys = new Set(reviewSrc.map(r => r.key).concat(log.doneKeys || []));
 
     const newSteps = [], reviewSteps = [];
     const rows = TYPES.map(t => {
       const remainNew = Math.max(0, s.dailyNew[t] - (log.newCount[t] || 0));
       const remainRev = Math.max(0, s.dailyReview[t] - (log.reviewCount[t] || 0));
-      const newList = Scheduler.newItems(t, remainNew);
+      const newList = Scheduler.newItems(t, remainNew);   // 3A 新词（冲刺时已过滤为 3A）
+
+      // 冲刺模式：新词不够时，用 3A 已学但未掌握的补满新学配额，判分按复习算
+      let fillList = [];
+      if (sprint && newList.length < remainNew) {
+        fillList = Scheduler.sprintFillItems(t, remainNew - newList.length, excludeKeys);
+        fillList.forEach(it => excludeKeys.add(Store.keyOf(it)));   // 跨类型去重保险
+      }
+
       const revList = revByType[t].slice(0, remainRev);
       newList.forEach(it => newSteps.push({ item: it, mode: 'new' }));
+      fillList.forEach(it => newSteps.push({ item: it, mode: 'review', countAsNew: true }));
       revList.forEach(r => reviewSteps.push({ item: r, mode: 'review' }));
       return `<div class="task-row">
         <div class="n">${typeLabel(t)}</div>
-        <div class="count">新学 <b>${newList.length}</b> / ${s.dailyNew[t]} · 复习 <b>${revList.length}</b> / ${s.dailyReview[t]}</div>
+        <div class="count">新学 <b>${newList.length + fillList.length}</b> / ${s.dailyNew[t]} · 复习 <b>${revList.length}</b> / ${s.dailyReview[t]}</div>
       </div>`;
     }).join('');
 
@@ -236,6 +256,16 @@
     const pendingStudy = (s.preStudy === false ? [] : studyQueue)
       .filter(it => !studyDone.has(Store.keyOf(it)));
 
+    // 3A 掌握进度：3A 没全部掌握前，新词闸门是关着的
+    let a3Total = 0, a3Mastered = 0;
+    for (const it of Store.lexicon()) {
+      if (!Scheduler.is3A(it)) continue;
+      a3Total++;
+      const r = Store.getRecord(Store.keyOf(it));
+      if (r && r.mastered) a3Mastered++;
+    }
+    const a3Gated = !Scheduler.all3AMastered();
+
     // 今日任务全部完成 → 自动打卡（每天只记一次）
     let just = null;
     if (total === 0 && !Store.hasCheckin(today)) {
@@ -249,7 +279,8 @@
         <h2>今日任务</h2>
         ${rows}
         ${pendingStudy.length ? `<div class="task-row"><div class="n">🔤 新词先学</div><div class="count">还有 <b>${pendingStudy.length}</b> 个要认一认</div></div>` : ''}
-        <p class="muted" style="margin:10px 2px 0">每天固定安排，学完自动排复习～</p>
+        ${a3Gated ? `<p class="muted" style="margin:10px 2px 0;color:#e86a2b">🔥 3A 冲刺中（已掌握 <b>${a3Mastered}/${a3Total}</b>）：这几天每天的题都会优先练 3A 没掌握的，新学配额也用 3A 补齐，3A 全掌握后自动恢复～</p>` : `<p class="muted" style="margin:10px 2px 0">3A 已全部掌握，新的单词已开放 🎉</p>`}
+        <p class="muted" style="margin:6px 2px 0">每天固定安排，学完自动排复习～</p>
       </div>
 
       <button id="startBtn" class="btn big" ${total ? '' : 'disabled'}>${total ? (pendingStudy.length ? '先学 ' + pendingStudy.length + ' 个新词，再默写' : '开始听写 (' + total + ')') : '今日任务已完成 🎉'}</button>
@@ -861,18 +892,31 @@
     const skipped = (correct === null);
     const right = (correct === true) ? 1 : 0;
     const wrong = (correct === false) ? 1 : 0;
+    const log = todayLog();
+    const key = Store.keyOf(it);
+
     if (step.mode === 'new') {
       Store.learn(it, d);                                  // 建立记录，明天进复习
       if (wrong) Store.answer(it, false, d);               // 写错 → 进错题本、重排
-      const log = todayLog();
       log.newCount[it.type] = (log.newCount[it.type] || 0) + 1;
       Store.bumpLog({ newCount: log.newCount, correct: (log.correct || 0) + right, wrong: (log.wrong || 0) + wrong });
     } else {
       if (skipped) Store.postpone(it, d);                  // 跳过 → 推到明天，今天不再出现
-      else Store.answer(it, correct, d);
-      const log = todayLog();
-      log.reviewCount[it.type] = (log.reviewCount[it.type] || 0) + 1;
-      Store.bumpLog({ reviewCount: log.reviewCount, correct: (log.correct || 0) + right, wrong: (log.wrong || 0) + wrong });
+      else Store.answer(it, correct, d);                   // 判分按复习：答对推进、答错重来
+      // 冲刺模式补进新学配额的 3A 旧词：占用新学配额，但判分走复习
+      if (step.countAsNew) {
+        log.newCount[it.type] = (log.newCount[it.type] || 0) + 1;
+        Store.bumpLog({ newCount: log.newCount, correct: (log.correct || 0) + right, wrong: (log.wrong || 0) + wrong });
+      } else {
+        log.reviewCount[it.type] = (log.reviewCount[it.type] || 0) + 1;
+        Store.bumpLog({ reviewCount: log.reviewCount, correct: (log.correct || 0) + right, wrong: (log.wrong || 0) + wrong });
+      }
+    }
+
+    // 记住今天做过的题，冲刺补题时同一天不会再出现
+    if (log.doneKeys.indexOf(key) < 0) {
+      log.doneKeys.push(key);
+      Store.bumpLog({ doneKeys: log.doneKeys });
     }
     if (wrong) sess.wrongList.push(it);
     nextStep();
