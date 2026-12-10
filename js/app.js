@@ -3,7 +3,7 @@
   const $ = (s, r) => (r || document).querySelector(s);
   const view = $('#view');
   // 和 sw.js 里的 CACHE 保持一致，用来确认 iPad 上跑的是哪个版本
-  const APP_VERSION = 'eb-v25';
+  const APP_VERSION = 'eb-v26';
 
   const PRAISE = [
     '太棒了！完全正确！🎉',
