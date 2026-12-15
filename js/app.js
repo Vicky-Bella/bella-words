@@ -3,7 +3,7 @@
   const $ = (s, r) => (r || document).querySelector(s);
   const view = $('#view');
   // 和 sw.js 里的 CACHE 保持一致，用来确认 iPad 上跑的是哪个版本
-  const APP_VERSION = 'eb-v26';
+  const APP_VERSION = 'eb-v27';
 
   const PRAISE = [
     '太棒了！完全正确！🎉',
@@ -255,6 +255,8 @@
     const studyDone = new Set(todayLog().studyDone || []);
     const pendingStudy = (s.preStudy === false ? [] : studyQueue)
       .filter(it => !studyDone.has(Store.keyOf(it)));
+    // 上次没做完的听写（中途离开过）→ 首页显示「继续」
+    const resume = resumePayload();
 
     // 3A 掌握进度：3A 没全部掌握前，新词闸门是关着的
     let a3Total = 0, a3Mastered = 0;
@@ -268,7 +270,7 @@
 
     // 今日任务全部完成 → 自动打卡（每天只记一次）
     let just = null;
-    if (total === 0 && !Store.hasCheckin(today)) {
+    if (total === 0 && !resume && !Store.hasCheckin(today)) {
       just = Store.checkIn(today);
     }
 
@@ -283,7 +285,10 @@
         <p class="muted" style="margin:6px 2px 0">每天固定安排，学完自动排复习～</p>
       </div>
 
-      <button id="startBtn" class="btn big" ${total ? '' : 'disabled'}>${total ? (pendingStudy.length ? '先学 ' + pendingStudy.length + ' 个新词，再默写' : '开始听写 (' + total + ')') : '今日任务已完成 🎉'}</button>
+      ${resume
+        ? `<button id="startBtn" class="btn big">继续听写 (第 ${resume.idx + 1}/${resume.steps.length} 题)</button>
+           <button id="restartDayBtn" class="btn gray" style="margin-top:8px">重新开始今日任务</button>`
+        : `<button id="startBtn" class="btn big" ${total ? '' : 'disabled'}>${total ? (pendingStudy.length ? '先学 ' + pendingStudy.length + ' 个新词，再默写' : '开始听写 (' + total + ')') : '今日任务已完成 🎉'}</button>`}
 
       <div class="card" style="margin-top:14px">
         <h2>学习进度</h2>
@@ -292,7 +297,16 @@
     `;
 
     const sb = $('#startBtn');
-    if (sb && total) sb.onclick = () => {
+    if (sb && (total || resume)) sb.onclick = () => {
+      if (resume) { resumeSession(); return; }
+      if (pendingStudy.length) startStudy(pendingStudy, () => startSession(steps, '今日听写'));
+      else startSession(steps, '今日听写');
+    };
+    const rdb = $('#restartDayBtn');
+    if (rdb) rdb.onclick = () => {
+      if (!confirm('放弃上次的进度，重新开始今天的听写吗？（已经做过的题不会重复）')) return;
+      clearSession();
+      if (!steps.length) { toast('今天已经没有要做的题啦'); go('today'); return; }
       if (pendingStudy.length) startStudy(pendingStudy, () => startSession(steps, '今日听写'));
       else startSession(steps, '今日听写');
     };
@@ -315,6 +329,59 @@
 
   /* ---------------- 听写会话 ---------------- */
   let sess = null;
+
+  /* ---- 会话断点：中途离开后能接着上次那题做 ---- */
+  const SESS_KEY = 'eb.session';
+  // 保存当前会话（步骤清单 + 做到第几题 + 本次得分 + 错题）
+  function saveSession() {
+    if (!sess) return;
+    try {
+      const p = {
+        date: Scheduler.todayStr(),
+        title: sess.title,
+        idx: sess.idx,
+        correct: sess.correct,
+        wrongKeys: sess.wrongList.map(it => Store.keyOf(it)),
+        steps: sess.steps.map(s => ({ k: Store.keyOf(s.item), m: s.mode, n: s.countAsNew ? 1 : 0 })),
+      };
+      localStorage.setItem(SESS_KEY, JSON.stringify(p));
+    } catch (e) {}
+  }
+  function clearSession() {
+    try { localStorage.removeItem(SESS_KEY); } catch (e) {}
+  }
+  // 读取未完成的会话；跨天、已做完或词库变动导致条目失效时返回 null
+  function resumePayload() {
+    try {
+      const raw = localStorage.getItem(SESS_KEY);
+      if (!raw) return null;
+      const p = JSON.parse(raw);
+      if (!p || p.date !== Scheduler.todayStr()) return null;
+      if (!Array.isArray(p.steps) || !p.steps.length) return null;
+      if (!(p.idx >= 0) || p.idx >= p.steps.length) return null;
+      const map = {};
+      for (const it of Store.lexicon()) map[Store.keyOf(it)] = it;
+      const steps = [];
+      for (const s of p.steps) {
+        const item = map[s.k];
+        if (!item) return null;          // 词库变了，整条会话作废
+        steps.push({ item, mode: s.m, countAsNew: !!s.n });
+      }
+      const wrongList = (p.wrongKeys || []).map(k => map[k]).filter(Boolean);
+      return { steps, idx: p.idx, correct: p.correct || 0, title: p.title || '今日听写', wrongList };
+    } catch (e) { return null; }
+  }
+  // 从断点继续
+  function resumeSession() {
+    const p = resumePayload();
+    if (!p) { clearSession(); toast('上次的进度已失效，重新开始吧'); go('today'); return; }
+    sess = { steps: p.steps, idx: p.idx, correct: p.correct, title: p.title, wrongList: p.wrongList };
+    $('#session').classList.remove('hidden');
+    $('#session').setAttribute('aria-hidden', 'false');
+    warmupOcr();
+    preloadAudio(p.steps);
+    renderStep();
+  }
 
   /* ---- 读音：优先本地预生成 mp3（有道，高质量），回退在线有道，最后系统 TTS ---- */
   let ttsVoice = null;
@@ -745,6 +812,7 @@
     if (!sess) return;
     sess.idx++;
     if (sess.idx >= sess.steps.length) return showResult();
+    saveSession();
     renderStep();
   }
 
@@ -923,6 +991,7 @@
   }
 
   function showResult() {
+    clearSession();               // 本次听写已做完，断点作废
     const total = sess.steps.length;
     const sc = sess.correct;
     const rate = total ? Math.round(sc / total * 100) : 0;
